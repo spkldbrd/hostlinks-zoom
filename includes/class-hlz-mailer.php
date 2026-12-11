@@ -190,6 +190,53 @@ class HLZ_Mailer {
 	}
 
 	/**
+	 * Addresses this send will actually mail, after the already-sent rules.
+	 *
+	 * @param array<int,array{name:string,email:string,status:string}> $recipients
+	 * @return array<int,string>
+	 */
+	public static function recipients_to_mail( int $eve_id, array $recipients, bool $failures_only ): array {
+		$prior = array();
+		foreach ( HLZ_Shares::sends_for_event( $eve_id ) as $row ) {
+			$prior[ strtolower( (string) $row->email ) ] = $row;
+		}
+		$out = array();
+		foreach ( $recipients as $person ) {
+			$email     = strtolower( $person['email'] );
+			$prev      = $prior[ $email ] ?? null;
+			$had_error = $prev && trim( (string) $prev->error ) !== '';
+			$already   = $prev && trim( (string) $prev->sent_at ) !== '' && ! $had_error;
+			if ( $failures_only ) {
+				if ( ! $had_error ) {
+					continue;
+				}
+			} elseif ( $already || $had_error ) {
+				continue;
+			}
+			if ( $email !== '' ) {
+				$out[] = $email;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Mail one class recipient and log the result.
+	 */
+	public static function send_one( array $event, object $template, array $recordings, string $note, string $email ): bool {
+		$eve_id  = (int) $event['eve_id'];
+		$subject = self::render_subject( $template, $event );
+		$body    = self::message_html( self::render( $template, $event, $recordings, $note ) );
+		$ok      = wp_mail( $email, $subject, $body, self::headers( true ) );
+		HLZ_Shares::record_send(
+			$eve_id,
+			strtolower( $email ),
+			$ok ? '' : 'wp_mail returned false. Check SMTP2GO.'
+		);
+		return $ok;
+	}
+
+	/**
 	 * One copy to a single address. Does not log a class send or start the share clock.
 	 *
 	 * @param array<int,object> $recordings

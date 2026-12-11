@@ -13,6 +13,7 @@ class HLZ_Admin {
 		add_action( 'admin_menu', array( __CLASS__, 'register_menus' ) );
 		add_action( 'admin_init', array( __CLASS__, 'handle_post' ) );
 		add_action( 'admin_head', array( __CLASS__, 'styles' ) );
+		add_action( 'wp_ajax_hlz_send_batch', array( __CLASS__, 'ajax_send_batch' ) );
 	}
 
 	public static function register_menus(): void {
@@ -63,7 +64,17 @@ class HLZ_Admin {
 			.hlz-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 			.hlz-actions form{margin:0}
 			.hlz-preview-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(280px,.85fr);gap:16px;align-items:start;margin:16px 0}
-			.hlz-preview-grid>.hlz-card{margin:0}
+			.hlz-preview-grid>.hlz-card,.hlz-preview-side>.hlz-card{margin:0}
+			.hlz-preview-side{display:flex;flex-direction:column;gap:16px;min-width:0}
+			.hlz-note-row{display:flex;gap:8px;align-items:flex-end;margin:0 0 10px}
+			.hlz-note-row .hlz-note-field{flex:1;min-width:0;margin:0}
+			.hlz-note-row .button{flex:0 0 auto;margin-bottom:1px}
+			.hlz-send-progress{margin-top:12px}
+			.hlz-send-bar{height:10px;background:#f0f0f1;border-radius:999px;overflow:hidden}
+			.hlz-send-bar span{display:block;height:100%;width:0;background:#2271b1}
+			.hlz-spin{display:inline-block;width:14px;height:14px;border:2px solid #c3c4c7;border-top-color:#2271b1;border-radius:50%;animation:hlz-spin .7s linear infinite;vertical-align:-2px;margin-right:6px}
+			.hlz-spin[hidden]{display:none}
+			@keyframes hlz-spin{to{transform:rotate(360deg)}}
 			.hlz-title-card{padding:12px 16px;display:flex;justify-content:space-between;gap:20px;align-items:flex-start;flex-wrap:wrap}
 			.hlz-title-main{flex:1;min-width:240px}
 			.hlz-title-main h2{margin:0 0 4px}
@@ -299,8 +310,7 @@ class HLZ_Admin {
 			self::redirect_list( self::days_from_request(), 'Class not found.', true );
 		}
 
-		$note = self::note_from_post();
-		HLZ_Mailer::remember_note( $eve_id, $note );
+		$note = self::note_for_send( $eve_id );
 
 		$template = HLZ_Mailer::template_for_event( $event );
 		if ( ! $template ) {
@@ -322,8 +332,7 @@ class HLZ_Admin {
 			self::redirect_list( self::days_from_request(), 'Class not found.', true );
 		}
 
-		$note = self::note_from_post();
-		HLZ_Mailer::remember_note( $eve_id, $note );
+		$note = self::note_for_send( $eve_id );
 
 		$template = HLZ_Mailer::template_for_event( $event );
 		if ( ! $template ) {
@@ -720,7 +729,10 @@ class HLZ_Admin {
 		self::render_template_picker( $event );
 		self::render_email_panel( $event, $rows );
 		echo '</div>';
+		echo '<div class="hlz-preview-side">';
+		self::render_send_card( $event );
 		self::render_attendees_panel( $event );
+		echo '</div>';
 		echo '</div>';
 
 		self::render_match_form( $event, $rows, $choices );
@@ -750,25 +762,58 @@ class HLZ_Admin {
 		}
 		echo '<br><strong>Subject:</strong> ' . esc_html( HLZ_Mailer::render_subject( $template, $event ) ) . '</p>';
 		$preview = HLZ_Mailer::render( $template, $event, $rows, $note );
-		$me      = wp_get_current_user();
 		echo '<form method="post">';
 		wp_nonce_field( 'hlz_send' );
 		echo '<input type="hidden" name="eve_id" value="' . esc_attr( (string) $eve_id ) . '">';
-		echo '<p style="margin:0 0 8px"><label for="hlz-note"><strong>Special message</strong></label><br>';
+		echo '<div class="hlz-note-row">';
+		echo '<p class="hlz-note-field"><label for="hlz-note"><strong>Special message</strong></label><br>';
 		echo '<textarea id="hlz-note" name="hlz_note" class="hlz-note">' . esc_textarea( $note ) . '</textarea></p>';
-		echo '<div class="hlz-mail-preview">' . wp_kses_post( $preview ) . '</div>';
-		echo '<p class="hlz-actions" style="margin-top:10px">';
 		echo '<button type="submit" class="button" name="hlz_action" value="update_preview">Update preview</button>';
-		echo '<label for="hlz-test-email">Test</label> ';
-		echo '<input id="hlz-test-email" name="hlz_test_email" type="email" class="regular-text" value="' . esc_attr( (string) $me->user_email ) . '"> ';
-		echo '<button type="submit" class="button" name="hlz_action" value="send_test">Send test</button>';
-		echo '</p>';
-		echo '<p class="hlz-actions">';
-		echo '<button type="submit" class="button button-primary" name="hlz_action" value="send">Send</button> ';
-		echo '<button type="submit" class="button" name="hlz_action" value="resend_failures">Resend failures</button>';
-		echo '</p>';
-		echo '<p class="hlz-muted" style="margin:6px 0 0">Test does not email the class. Send skips anyone already emailed. Resend failures retries only failed addresses.</p>';
+		echo '</div>';
+		echo '<div class="hlz-mail-preview">' . wp_kses_post( $preview ) . '</div>';
 		echo '</form>';
+	}
+
+	private static function render_send_card( array $event ): void {
+		$eve_id   = (int) $event['eve_id'];
+		$template = HLZ_Mailer::template_for_event( $event );
+		$me       = wp_get_current_user();
+		$ready    = 0;
+		$failed   = 0;
+		if ( $template ) {
+			$people = HLZ_Recipients::for_event( $event );
+			if ( ! is_wp_error( $people ) ) {
+				$ready  = count( HLZ_Mailer::recipients_to_mail( $eve_id, $people, false ) );
+				$failed = count( HLZ_Mailer::recipients_to_mail( $eve_id, $people, true ) );
+			}
+		}
+
+		echo '<div class="hlz-card">';
+		echo '<h2>Send</h2>';
+		if ( ! $template ) {
+			echo '<p>Choose a template before sending.</p></div>';
+			return;
+		}
+		echo '<form method="post" id="hlz-send-form">';
+		wp_nonce_field( 'hlz_send' );
+		echo '<input type="hidden" name="eve_id" value="' . esc_attr( (string) $eve_id ) . '">';
+		echo '<p class="hlz-actions" style="margin-top:0">';
+		echo '<label for="hlz-test-email">Test</label> ';
+		echo '<input id="hlz-test-email" name="hlz_test_email" type="email" class="regular-text" value="' . esc_attr( (string) $me->user_email ) . '" style="max-width:220px"> ';
+		echo '<button type="submit" class="button" name="hlz_action" value="send_test" id="hlz-send-test">Send test</button>';
+		echo '</p>';
+		echo '<p class="hlz-muted" style="margin:0 0 10px">Test does not email the class and does not start the share clock.</p>';
+		echo '<p class="hlz-actions">';
+		echo '<button type="button" class="button button-primary" id="hlz-send-class" data-failures="0">Send</button> ';
+		echo '<button type="button" class="button" id="hlz-resend-failures" data-failures="1"' . ( $failed > 0 ? '' : ' disabled' ) . '>Resend failures</button>';
+		echo '</p>';
+		echo '<p class="hlz-muted" style="margin:6px 0 0">' . (int) $ready . ' ready to send. Send skips anyone already emailed. Resend failures retries ' . (int) $failed . ' failed address' . ( $failed === 1 ? '' : 'es' ) . '.</p>';
+		echo '<div id="hlz-send-progress" class="hlz-send-progress" hidden>';
+		echo '<div class="hlz-send-bar"><span id="hlz-send-bar-fill"></span></div>';
+		echo '<p class="hlz-muted" style="margin:8px 0 0"><span class="hlz-spin" id="hlz-send-spin" hidden></span><span id="hlz-send-status"></span></p>';
+		echo '</div>';
+		echo '</form></div>';
+		self::render_send_script( $eve_id );
 	}
 
 	private static function render_attendees_panel( array $event ): void {
@@ -1207,6 +1252,260 @@ class HLZ_Admin {
 		echo '<tr><th scope="row"><label for="' . esc_attr( $name ) . '">' . esc_html( $label ) . '</label></th><td>';
 		echo '<input name="' . esc_attr( $name ) . '" id="' . esc_attr( $name ) . '" type="text" class="regular-text" value="' . esc_attr( $value ) . '">';
 		echo '</td></tr>';
+	}
+
+	private static function render_send_script( int $eve_id ): void {
+		$ajax = admin_url( 'admin-ajax.php' );
+		echo '<script>
+		(function () {
+			var form = document.getElementById("hlz-send-form");
+			var testBtn = document.getElementById("hlz-send-test");
+			var sendBtn = document.getElementById("hlz-send-class");
+			var retryBtn = document.getElementById("hlz-resend-failures");
+			var box = document.getElementById("hlz-send-progress");
+			var fill = document.getElementById("hlz-send-bar-fill");
+			var spin = document.getElementById("hlz-send-spin");
+			var status = document.getElementById("hlz-send-status");
+			if (!form || !sendBtn) return;
+			form.addEventListener("submit", function () {
+				var note = document.getElementById("hlz-note");
+				if (!note) return;
+				var hidden = form.querySelector("input[name=hlz_note]");
+				if (!hidden) {
+					hidden = document.createElement("input");
+					hidden.type = "hidden";
+					hidden.name = "hlz_note";
+					form.appendChild(hidden);
+				}
+				hidden.value = note.value;
+			});
+			if (testBtn) {
+				testBtn.addEventListener("click", function () {
+					testBtn.disabled = true;
+					testBtn.textContent = "Sending test…";
+				});
+			}
+			function setBusy(busy) {
+				sendBtn.disabled = busy;
+				if (retryBtn) retryBtn.disabled = busy || retryBtn.dataset.hadNone === "1";
+				if (testBtn) testBtn.disabled = busy;
+			}
+			function showProgress(done, total, line, spinning) {
+				box.hidden = false;
+				if (spin) spin.hidden = !spinning;
+				var pct = total > 0 ? Math.round((done / total) * 100) : 0;
+				fill.style.width = pct + "%";
+				status.textContent = line;
+			}
+			async function postStep(mode, failures) {
+				var body = new FormData();
+				body.append("action", "hlz_send_batch");
+				body.append("_ajax_nonce", form.querySelector("[name=_wpnonce]").value);
+				body.append("eve_id", "' . (int) $eve_id . '");
+				body.append("mode", mode);
+				body.append("failures_only", failures ? "1" : "0");
+				var note = document.getElementById("hlz-note");
+				if (note) body.append("hlz_note", note.value);
+				var res = await fetch(' . wp_json_encode( $ajax ) . ', { method: "POST", body: body, credentials: "same-origin" });
+				var data = await res.json();
+				if (!data || !data.success) {
+					throw new Error((data && data.data && data.data.message) ? data.data.message : "Send stopped.");
+				}
+				return data.data;
+			}
+			async function runSend(failures) {
+				setBusy(true);
+				showProgress(0, 1, "Preparing the list…", true);
+				try {
+					var start = await postStep("start", failures);
+					var total = start.total || 0;
+					if (total === 0) {
+						showProgress(1, 1, start.message || "No one to email.", false);
+						setBusy(false);
+						return;
+					}
+					var done = 0;
+					while (done < total) {
+						var step = await postStep("step", failures);
+						done = (step.sent || 0) + (step.failed || 0);
+						var who = step.email ? " — " + step.email : "";
+						showProgress(done, total, done + " of " + total + who, true);
+						if (step.done) break;
+					}
+					window.location.reload();
+				} catch (err) {
+					showProgress(0, 1, err && err.message ? err.message : "Send stopped.", false);
+					setBusy(false);
+				}
+			}
+			sendBtn.addEventListener("click", function () { runSend(false); });
+			if (retryBtn) {
+				if (retryBtn.disabled) retryBtn.dataset.hadNone = "1";
+				retryBtn.addEventListener("click", function () {
+					if (retryBtn.dataset.hadNone === "1") return;
+					runSend(true);
+				});
+			}
+		})();
+		</script>';
+	}
+
+	public static function ajax_send_batch(): void {
+		check_ajax_referer( 'hlz_send' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( array( 'message' => 'You cannot send from this account.' ), 403 );
+		}
+		$eve_id   = absint( $_POST['eve_id'] ?? 0 );
+		$mode     = sanitize_key( wp_unslash( $_POST['mode'] ?? '' ) );
+		$failures = ! empty( $_POST['failures_only'] ) && (string) wp_unslash( $_POST['failures_only'] ) === '1';
+		$event    = HLZ_Bridge::get_event( $eve_id );
+		if ( ! $event ) {
+			wp_send_json_error( array( 'message' => 'Class not found.' ) );
+		}
+		if ( $mode === 'start' ) {
+			self::ajax_send_start( $event, $failures );
+		}
+		if ( $mode === 'step' ) {
+			self::ajax_send_step( $eve_id );
+		}
+		wp_send_json_error( array( 'message' => 'Unknown send step.' ) );
+	}
+
+	/**
+	 * @param array<string,mixed> $event
+	 */
+	private static function ajax_send_start( array $event, bool $failures ): void {
+		$eve_id = (int) $event['eve_id'];
+		$note   = self::note_for_send( $eve_id );
+		$template = HLZ_Mailer::template_for_event( $event );
+		if ( ! $template ) {
+			wp_send_json_error( array( 'message' => 'Choose an email template for this class before sending.' ) );
+		}
+		$prepared = HLZ_Shares::prepare_event( $eve_id );
+		$rows     = HLZ_Shares::for_event( $eve_id );
+		if ( is_wp_error( $prepared ) && ! self::links_ready( $event, $rows ) ) {
+			wp_send_json_error( array( 'message' => $prepared->get_error_message() ) );
+		}
+		if ( ! self::links_ready( $event, $rows ) ) {
+			$needs_passcode = false;
+			foreach ( $rows as $row ) {
+				if ( in_array( (string) ( $row->share_origin ?? '' ), array( 'needs_passcode', 'needs_passcode_internal' ), true ) ) {
+					$needs_passcode = true;
+				}
+			}
+			wp_send_json_error(
+				array(
+					'message' => $needs_passcode
+						? 'Enter the existing Zoom passcode before sending to the class.'
+						: 'Each day of this class needs a share link before sending.',
+				)
+			);
+		}
+		$people = HLZ_Recipients::for_event( $event );
+		if ( is_wp_error( $people ) ) {
+			wp_send_json_error( array( 'message' => $people->get_error_message() ) );
+		}
+		$queue = HLZ_Mailer::recipients_to_mail( $eve_id, $people, $failures );
+		set_transient(
+			self::send_queue_key( $eve_id ),
+			array(
+				'emails'  => array_values( $queue ),
+				'note'    => $note,
+				'sent'    => 0,
+				'failed'  => 0,
+				'index'   => 0,
+			),
+			30 * MINUTE_IN_SECONDS
+		);
+		if ( empty( $queue ) ) {
+			wp_send_json_success(
+				array(
+					'total'   => 0,
+					'message' => $failures ? 'No failed addresses to resend.' : 'No one left to email.',
+				)
+			);
+		}
+		wp_send_json_success(
+			array(
+				'total'  => count( $queue ),
+				'sent'   => 0,
+				'failed' => 0,
+			)
+		);
+	}
+
+	private static function ajax_send_step( int $eve_id ): void {
+		$event = HLZ_Bridge::get_event( $eve_id );
+		$key   = self::send_queue_key( $eve_id );
+		$queue = get_transient( $key );
+		if ( ! $event || ! is_array( $queue ) || empty( $queue['emails'] ) || ! is_array( $queue['emails'] ) ) {
+			wp_send_json_error( array( 'message' => 'The send list expired. Reload the page and try again.' ) );
+		}
+		$template = HLZ_Mailer::template_for_event( $event );
+		if ( ! $template ) {
+			wp_send_json_error( array( 'message' => 'Choose an email template for this class before sending.' ) );
+		}
+		$index  = (int) ( $queue['index'] ?? 0 );
+		$emails = $queue['emails'];
+		$total  = count( $emails );
+		if ( $index >= $total ) {
+			delete_transient( $key );
+			wp_send_json_success(
+				array(
+					'done'   => true,
+					'total'  => $total,
+					'sent'   => (int) ( $queue['sent'] ?? 0 ),
+					'failed' => (int) ( $queue['failed'] ?? 0 ),
+					'email'  => '',
+				)
+			);
+		}
+		$email = (string) $emails[ $index ];
+		$rows  = HLZ_Shares::for_event( $eve_id );
+		$ok    = HLZ_Mailer::send_one( $event, $template, $rows, (string) ( $queue['note'] ?? '' ), $email );
+		if ( $ok ) {
+			$queue['sent'] = (int) $queue['sent'] + 1;
+		} else {
+			$queue['failed'] = (int) $queue['failed'] + 1;
+		}
+		$queue['index'] = $index + 1;
+		$done = $queue['index'] >= $total;
+		if ( $done ) {
+			if ( (int) $queue['sent'] > 0 ) {
+				HLZ_Shares::mark_sent( $eve_id, HLZ_Templates::share_days( $template ) );
+			}
+			$sent   = (int) $queue['sent'];
+			$failed = (int) $queue['failed'];
+			self::flash(
+				sprintf( 'Sent %1$d, failed %2$d.', $sent, $failed ),
+				$sent === 0 && $failed > 0
+			);
+			delete_transient( $key );
+		} else {
+			set_transient( $key, $queue, 30 * MINUTE_IN_SECONDS );
+		}
+		wp_send_json_success(
+			array(
+				'done'   => $done,
+				'total'  => $total,
+				'sent'   => (int) $queue['sent'],
+				'failed' => (int) $queue['failed'],
+				'email'  => $email,
+			)
+		);
+	}
+
+	private static function send_queue_key( int $eve_id ): string {
+		return 'hlz_send_queue_' . get_current_user_id() . '_' . $eve_id;
+	}
+
+	private static function note_for_send( int $eve_id ): string {
+		if ( isset( $_POST['hlz_note'] ) ) {
+			$note = self::note_from_post();
+			HLZ_Mailer::remember_note( $eve_id, $note );
+			return $note;
+		}
+		return HLZ_Mailer::remembered_note( $eve_id );
 	}
 
 	private static function note_from_post(): string {
